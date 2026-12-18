@@ -4,6 +4,8 @@
 
 PackSentry downloads a package, reads its files without installing or running anything, and gives it a risk score from 0 to 100 with the reasons: the exact file, line and code that triggered each finding.
 
+![The PackSentry home screen: a scan box beside a Package Facts label showing what each finding adds to the score](docs/home.png)
+
 ![A PackSentry report for esbuild: a risk score of 64, the findings with file and line, and package facts](docs/report.png)
 
 ## Contents
@@ -90,7 +92,7 @@ A file is limited to 500 packages per upload. A pinned version that was scanned 
 
 **History.** Every scan is saved. Each report has its own address (`/#/scan/12`), so Back, reload and shared links work.
 
-The dashboard follows your system's light or dark setting and works on a phone:
+The top of every report takes the colour of its verdict (green, amber, orange or red), and the Package Facts label shows how many points each rule added. It works on a phone:
 
 <img src="docs/report-phone.png" alt="The same report on a phone" width="300">
 
