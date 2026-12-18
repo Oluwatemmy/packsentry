@@ -1,0 +1,50 @@
+import os
+import tempfile
+
+os.environ["PACKSENTRY_DB"] = os.path.join(tempfile.mkdtemp(), "test.db")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import registry, scanner  # noqa: E402
+from app.main import app  # noqa: E402
+
+client = TestClient(app)
+
+FAKE = {
+    "ecosystem": "pypi", "name": "sample", "version": "1.0.0", "summary": "", "repo_url": None,
+    "archive": "sample-1.0.0.tar.gz", "maintainers": [], "release_count": 1, "first_published": None,
+    "last_published": None, "stats": {}, "score": 42, "rule_score": 42, "verdict": "suspicious",
+    "findings": [], "ai_review": None,
+}
+
+
+def test_scan_is_saved_and_listed(monkeypatch):
+    monkeypatch.setattr(scanner, "scan", lambda *a, **k: dict(FAKE))
+    created = client.post("/api/scans", json={"ecosystem": "pypi", "name": "sample"}).json()
+    assert created["score"] == 42 and created["id"]
+    assert client.get("/api/scans").json()[0]["id"] == created["id"]
+    assert client.get(f"/api/scans/{created['id']}").json()["verdict"] == "suspicious"
+    assert client.delete(f"/api/scans/{created['id']}").status_code == 204
+    assert client.get(f"/api/scans/{created['id']}").status_code == 404
+
+
+def test_unknown_package_is_404(monkeypatch):
+    def missing(*a, **k):
+        raise registry.PackageNotFound("nope is not on PyPI")
+
+    monkeypatch.setattr(scanner, "scan", missing)
+    response = client.post("/api/scans", json={"ecosystem": "pypi", "name": "nope"})
+    assert response.status_code == 404 and "not on PyPI" in response.json()["detail"]
+
+
+def test_bad_input_is_rejected():
+    assert client.post("/api/scans", json={"ecosystem": "cargo", "name": "x"}).status_code == 422
+    assert client.post("/api/scans", json={"ecosystem": "pypi", "name": "../../etc"}).status_code == 422
+    assert client.post("/api/scans", json={"ecosystem": "pypi", "name": "a b; rm"}).status_code == 422
+
+
+def test_manifest_endpoint():
+    ok = client.post("/api/manifest", json={"filename": "requirements.txt", "content": "flask==3.0.0\n"})
+    assert ok.json() == [{"ecosystem": "pypi", "name": "flask", "version": "3.0.0"}]
+    assert client.post("/api/manifest", json={"filename": "package.json", "content": "{bad"}).status_code == 400
+    assert client.post("/api/manifest", json={"filename": "x.txt", "content": "# nothing\n"}).status_code == 400
