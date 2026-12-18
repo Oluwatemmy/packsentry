@@ -45,6 +45,21 @@ def get(scan_id: int) -> dict | None:
     return {**json.loads(row["result"]), "id": row["id"], "created_at": row["created_at"]}
 
 
+def find(ecosystem: str, name: str, version: str, need_ai: bool = False) -> dict | None:
+    """The newest scan of this exact version from the last day, if there is one."""
+    with _lock:
+        rows = _conn.execute(
+            "SELECT id FROM scans WHERE ecosystem = ? AND lower(name) = lower(?) AND version = ? "
+            "AND created_at > datetime('now', '-1 day') ORDER BY id DESC",
+            (ecosystem, name, version),
+        ).fetchall()
+    for row in rows:
+        scan = get(row["id"])
+        if scan and (not need_ai or (scan.get("ai_review") or {}).get("status") == "done"):
+            return scan
+    return None
+
+
 def recent(limit: int = 50) -> list[dict]:
     with _lock:
         rows = _conn.execute(f"SELECT {SUMMARY} FROM scans ORDER BY id DESC LIMIT ?", (limit,)).fetchall()

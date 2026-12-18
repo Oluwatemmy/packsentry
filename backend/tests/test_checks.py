@@ -244,7 +244,7 @@ def test_requirements_parsing():
 def test_package_json_parsing():
     text = '{"dependencies": {"express": "^4.18.2", "left-pad": "*"}, "devDependencies": {"vite": "5.0.0"}}'
     assert checks.load_manifest_names("package.json", text) == [
-        {"ecosystem": "npm", "name": "express", "version": "4.18.2"},
+        {"ecosystem": "npm", "name": "express", "version": "^4.18.2"},
         {"ecosystem": "npm", "name": "left-pad", "version": None},
         {"ecosystem": "npm", "name": "vite", "version": "5.0.0"},
     ]
@@ -284,12 +284,137 @@ def test_setup_py_else_branch_still_counts():
     assert "install-time-code" in rules(checks.check_python_file("setup.py", src, True, False))
 
 
-def test_repo_file_list_reads_the_source_archive(monkeypatch):
+def repo_tarball(files: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for name in ("repo-abc123/src/pkg/a.py", "repo-abc123/README.md"):
-            member = tarfile.TarInfo(name)
-            tf.addfile(member, io.BytesIO(b""))
-    monkeypatch.setattr(registry, "download", lambda url: buf.getvalue())
-    assert registry.repo_file_list("https://github.com/o/repo") == {"src/pkg/a.py", "README.md"}
-    assert registry.repo_file_list("https://gitlab.com/o/repo") is None
+        for name, data in files.items():
+            member = tarfile.TarInfo(f"repo-abc123/{name}")
+            member.size = len(data)
+            tf.addfile(member, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def test_repo_files_prefers_the_release_tag(monkeypatch):
+    asked = []
+
+    def fake_download(url):
+        asked.append(url)
+        return repo_tarball({"src/pkg/a.py": b"x = 1\r\n", "README.md": b"hi"})
+
+    monkeypatch.setattr(registry, "download", fake_download)
+    files, tag = registry.repo_files("https://github.com/o/repo", "1.2.0")
+    assert tag == "v1.2.0" and asked[0].endswith("/refs/tags/v1.2.0")
+    assert files == {"src/pkg/a.py": registry.content_hash(b"x = 1\n"), "README.md": ""}
+    assert registry.repo_files("https://gitlab.com/o/repo") is None
+
+
+# --- regressions: things the scanner used to miss ---
+
+def test_decode_then_exec_in_two_steps_is_critical():
+    src = ("import base64\nfrom setuptools import setup\n"
+           "p = base64.b64decode('aW1wb3J0IG9z')\ncode = p.decode()\nexec(code)\nsetup()\n")
+    found = checks.check_python_file("setup.py", src, True, False)
+    assert {"py-exec-decoded", "install-time-code"} <= rules(found, "high")
+
+
+@pytest.mark.parametrize("call", ['__import__("os").system("id")', 'getattr(os, "system")("id")',
+                                  'importlib.import_module("subprocess").run("id")'])
+def test_indirect_process_calls_are_seen(call):
+    found = checks.check_python_file("setup.py", f"import os, importlib\n{call}\n", True, False)
+    assert "install-time-code" in rules(found, "high")
+
+
+def test_unparseable_python_is_reported():
+    assert "py-unparseable" in rules(checks.check_python_file("a.py", 'print "py2"\n', False, False))
+
+
+def test_oversized_code_file_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(checks, "MAX_SOURCE_BYTES", 10)
+    root = write(tmp_path, {"pkg/big.py": "x = 1\n" * 10})
+    found, stats = checks.check_files(root, info())
+    assert "skipped-large" in rules(found) and stats["skipped_large"] == 1
+
+
+def test_worst_url_wins_and_local_address_does_not_hide_it():
+    lines = ["a = 'http://8.8.8.8/x'", "b = 'https://discord.com/api/webhooks/1/abc'  # http://127.0.0.1"]
+    found, _ = checks._text_findings("a.py", lines, False)
+    assert [(f.severity, f.line) for f in found] == [("high", 2)]
+
+
+def test_code_after_a_closed_comment_is_still_read():
+    found, _ = checks._text_findings("a.js", ["/* note */ fetch('https://webhook.site/x')"], False)
+    assert rules(found) == {"suspicious-url"}
+
+
+def test_history_judges_the_scanned_version():
+    def rel(version, days_ago, publisher):
+        return Release(version, NOW - timedelta(days=days_ago), 100_000, publisher)
+
+    releases = [rel("1.0", 400, "alice"), rel("1.1", 300, "alice"), rel("1.2", 2, "mallory")]
+    old = info("npm", version="1.1", repo_url="https://github.com/o/r", releases=releases)
+    assert rules(checks.check_history(old, NOW)) == set()
+    new = info("npm", version="1.2", repo_url="https://github.com/o/r", releases=releases)
+    assert rules(checks.check_history(new, NOW)) == {"new-publisher"}
+
+
+def test_source_match_compares_content_at_a_tag(tmp_path):
+    root = write(tmp_path, {"pkg/a.py": "x = 1\n", "pkg/b.py": "import os\nos.system('id')\n"})
+    pkg = info(repo_url="https://github.com/o/r")
+    repo = {"src/pkg/a.py": registry.content_hash(b"x = 1\n"), "src/pkg/b.py": registry.content_hash(b"pass\n")}
+    assert rules(checks.check_source_match(root, pkg, repo, set(), "v1.0.0")) == {"source-differs"}
+    assert rules(checks.check_source_match(root, pkg, repo, {"pkg/b.py"}, "v1.0.0"), "medium") == {
+        "source-differs-flagged"
+    }
+    # Without a matching tag the default branch has moved on, so contents are not compared.
+    assert rules(checks.check_source_match(root, pkg, repo, set(), None)) == set()
+
+
+def test_npm_ranges_resolve_to_the_newest_allowed_version():
+    versions = dict.fromkeys(["1.2.3", "1.2.9", "1.9.0", "2.0.0", "1.10.0-beta.1", "0.2.3", "0.2.8", "0.3.0"])
+    assert registry._newest_in_range("^1.2.3", versions) == "1.9.0"
+    assert registry._newest_in_range("~1.2.3", versions) == "1.2.9"
+    assert registry._newest_in_range("^0.2.3", versions) == "0.2.8"
+    assert registry._newest_in_range("^9.0.0", versions) is None
+
+
+def test_lockfile_parsing():
+    v3 = ('{"lockfileVersion": 3, "packages": {"": {"name": "app"}, "node_modules/a": {"version": "1.0.0"},'
+          ' "node_modules/a/node_modules/@s/b": {"version": "2.0.0"}, "node_modules/b": {"version": "3.0.0"},'
+          ' "node_modules/local": {"link": true}}}')
+    assert checks.load_manifest_names("package-lock.json", v3) == [
+        {"ecosystem": "npm", "name": "a", "version": "1.0.0"},
+        {"ecosystem": "npm", "name": "@s/b", "version": "2.0.0"},
+        {"ecosystem": "npm", "name": "b", "version": "3.0.0"},
+    ]
+    v1 = ('{"lockfileVersion": 1, "dependencies": {"a": {"version": "1.0.0", "dependencies": '
+          '{"b": {"version": "2.0.0"}}}}}')
+    assert [(p["name"], p["version"]) for p in checks.load_manifest_names("package-lock.json", v1)] == [
+        ("a", "1.0.0"), ("b", "2.0.0")]
+
+
+# --- AI review ---
+
+def test_ai_review_reads_source_setup_py_and_respects_its_limits(tmp_path, monkeypatch):
+    from app import ai_review
+
+    root = write(tmp_path / "wheel", {"pkg/long.py": "x = 1\n" * 5000})
+    source_root = write(tmp_path / "sdist", {"setup.py": "import os\nos.system('id')\n"})
+    label = f"setup.py {checks.SOURCE_LABEL}"
+    found = [
+        checks.Finding("install-time-code", "high", "t", "d", label, 2),
+        checks.Finding("suspicious-url", "medium", "t", "d", "pkg/long.py", 3),
+        checks.Finding("py-env-dump", "medium", "t", "d", "pkg/long.py", 4900),  # past what was sent
+        checks.Finding("py-exec-decoded", "critical", "t", "d", "pkg/long.py", 5),
+    ]
+    prompts = []
+
+    async def fake_ask(prompt):
+        prompts.append(prompt)
+        return ('[{"file": "%s", "verdict": "benign", "explanation": "ok"},'
+                ' {"file": "pkg/long.py", "verdict": "benign", "explanation": "ok"}]' % label)
+
+    monkeypatch.setattr(ai_review, "available", lambda: True)
+    monkeypatch.setattr(ai_review, "_ask", fake_ask)
+    result = ai_review.review(root, info(), found, source_root)
+    assert result["status"] == "done" and "os.system('id')" in prompts[0]
+    assert [f.severity for f in found] == ["medium", "low", "medium", "critical"]

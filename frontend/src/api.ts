@@ -31,6 +31,8 @@ export interface AiReview {
 export interface Scan extends ScanSummary {
   summary: string;
   repo_url: string | null;
+  /** The release tag the repository was compared at; null when only the default branch was found. */
+  source_ref?: string | null;
   archive: string;
   maintainers: string[];
   release_count: number;
@@ -49,10 +51,15 @@ export interface PackageRef {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: { "Content-Type": "application/json", ...init?.headers },
-  });
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...init,
+      headers: { "Content-Type": "application/json", ...init?.headers },
+    });
+  } catch {
+    throw new Error("The PackSentry server is not answering. Start it and try again.");
+  }
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
     try {
@@ -72,8 +79,12 @@ export const api = {
   scans: () => request<ScanSummary[]>("/api/scans"),
   scan: (id: number) => request<Scan>(`/api/scans/${id}`),
   remove: (id: number) => request<void>(`/api/scans/${id}`, { method: "DELETE" }),
-  create: (pkg: PackageRef, ai: boolean) =>
-    request<Scan>("/api/scans", { method: "POST", body: JSON.stringify({ ...pkg, ai }) }),
+  /** `reuse` accepts a scan of the same version from the last day instead of scanning again. */
+  create: (pkg: PackageRef, ai: boolean, reuse = false) =>
+    request<Scan>("/api/scans", { method: "POST", body: JSON.stringify({ ...pkg, ai, reuse }) }),
   manifest: (filename: string, content: string) =>
-    request<PackageRef[]>("/api/manifest", { method: "POST", body: JSON.stringify({ filename, content }) }),
+    request<{ packages: PackageRef[]; total: number }>("/api/manifest", {
+      method: "POST",
+      body: JSON.stringify({ filename, content }),
+    }),
 };

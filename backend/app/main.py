@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import tarfile
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -24,13 +26,19 @@ app.add_middleware(
 class ScanRequest(BaseModel):
     ecosystem: str = Field(pattern="^(pypi|npm)$")
     name: str = Field(min_length=1, max_length=214, pattern=r"^[@A-Za-z0-9][\w.@/-]*$")
-    version: str | None = Field(default=None, max_length=64, pattern=r"^[\w.!+-]+$")
+    # A leading ^ or ~ is an npm range; it resolves to the newest version the range allows.
+    version: str | None = Field(default=None, max_length=64, pattern=r"^[\^~]?[\w.!+-]+$")
     ai: bool = False
+    # Published versions never change, so an earlier scan of the same version can be reused.
+    reuse: bool = False
 
 
 class ManifestRequest(BaseModel):
     filename: str = Field(max_length=200)
-    content: str = Field(max_length=500_000)
+    content: str = Field(max_length=5_000_000)  # lockfiles are big
+
+
+MAX_BATCH = 500
 
 
 @app.get("/api/health")
@@ -40,6 +48,10 @@ def health() -> dict:
 
 @app.post("/api/scans")
 def create_scan(request: ScanRequest) -> dict:
+    if request.reuse and request.version:
+        earlier = db.find(request.ecosystem, request.name, request.version, request.ai)
+        if earlier:
+            return earlier
     try:
         result = scanner.scan(request.ecosystem, request.name, request.version, request.ai)
     except registry.PackageNotFound as exc:
@@ -48,6 +60,8 @@ def create_scan(request: ScanRequest) -> dict:
         raise HTTPException(413, str(exc))
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"Could not reach the package registry: {exc}")
+    except (zipfile.BadZipFile, tarfile.TarError, KeyError, EOFError) as exc:
+        raise HTTPException(502, f"The registry returned a package this scanner could not read ({exc!r}).")
     scan_id = db.save(result)
     return db.get(scan_id)
 
@@ -71,15 +85,17 @@ def delete_scan(scan_id: int) -> None:
 
 
 @app.post("/api/manifest")
-def parse_manifest(request: ManifestRequest) -> list[dict]:
-    """Turn a requirements.txt or package.json into the list of packages to scan."""
+def parse_manifest(request: ManifestRequest) -> dict:
+    """Turn a requirements.txt, package.json or package-lock.json into the packages to scan."""
     try:
         packages = checks.load_manifest_names(request.filename, request.content)
     except json.JSONDecodeError:
         raise HTTPException(400, "That file is not valid JSON.")
     if not packages:
-        raise HTTPException(400, "No packages found. Use a requirements.txt or package.json.")
-    return packages[:100]
+        raise HTTPException(
+            400, "No packages found. Use a requirements.txt, package.json or package-lock.json."
+        )
+    return {"packages": packages[:MAX_BATCH], "total": len(packages)}
 
 
 # When the frontend has been built, serve it from the same address as the API.

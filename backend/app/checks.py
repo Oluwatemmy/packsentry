@@ -9,12 +9,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import popular
-from .registry import PackageInfo
+from .registry import PackageInfo, content_hash
 
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 NON_SHIPPED_DIRS = {"tests", "test", "testing", "docs", "doc", "examples", "example", "benchmarks"}
-COMMENT_LINE = re.compile(r"^\s*(#|//|\*|/\*)")
+# A comment line. "/* note */ code()" and "*/ code()" still carry code, so they are not skipped.
+COMMENT_LINE = re.compile(r"^\s*(#|//|\*(?!/)|/\*(?!.*\*/\s*\S))")
+CODE_SUFFIXES = (".py", ".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx", ".mts", ".cts")
+SOURCE_LABEL = "(source archive)"
 
 
 @dataclass
@@ -67,15 +70,18 @@ def _text_findings(rel: str, lines: list[str], demote: bool) -> tuple[list[Findi
     """Checks on raw text that apply to any language."""
     findings: list[Finding] = []
     caps: set[str] = set()
-    seen: set[str] = set()
+    seen: dict[str, Finding] = {}
 
     def add(rule: str, severity: str, title: str, detail: str, line: int) -> None:
-        if rule in seen:  # one finding per rule per file is enough
+        severity = "info" if demote else severity
+        old = seen.get(rule)
+        if old:  # one finding per rule per file, and it is the most serious one
+            if SEVERITIES.index(severity) > SEVERITIES.index(old.severity):
+                old.severity, old.title, old.line = severity, title, line
+                old.snippet = _snippet(lines, line)
             return
-        seen.add(rule)
-        findings.append(
-            Finding(rule, "info" if demote else severity, title, detail, rel, line, _snippet(lines, line))
-        )
+        seen[rule] = Finding(rule, severity, title, detail, rel, line, _snippet(lines, line))
+        findings.append(seen[rule])
 
     for number, text in enumerate(lines, 1):
         if COMMENT_LINE.match(text):
@@ -90,7 +96,7 @@ def _text_findings(rel: str, lines: list[str], demote: bool) -> tuple[list[Findi
                 number,
             )
         for pattern, what, severity in SUSPICIOUS_URLS:
-            if pattern.search(text) and not LOCAL_IP.search(text):
+            if any(not LOCAL_IP.match(m.group(0)) for m in pattern.finditer(text)):
                 caps.add("network")
                 add(
                     "suspicious-url",
@@ -131,6 +137,7 @@ PY_DECODERS = re.compile(
     r"b64decode|b32decode|b16decode|a85decode|fromhex|unhexlify|decompress|marshal\.loads"
     r"|urlopen|requests\.|rot13|codecs\.decode"
 )
+IMPORT_CALL = re.compile(r"""^(?:__import__|importlib\.import_module)\((['"])([\w.]+)\1\)""")
 
 
 class _PyVisitor(ast.NodeVisitor):
@@ -138,7 +145,17 @@ class _PyVisitor(ast.NodeVisitor):
         self.aliases: dict[str, str] = {}
         self.hits: list[tuple[str, int, str]] = []  # (kind, line, name)
         self.install_kinds: set[str] = set()  # kinds seen outside "if sys.argv ..." blocks
+        self.decoded: set[str] = set()  # names holding decoded or downloaded data
         self._argv_guard = 0
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        # `p = b64decode(...)` then `exec(p)` is the same thing as exec(b64decode(...)).
+        value = ast.unparse(node.value)
+        carried = any(isinstance(n, ast.Name) and n.id in self.decoded for n in ast.walk(node.value))
+        if carried or PY_DECODERS.search(value):
+            for target in node.targets:
+                self.decoded |= {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
+        self.generic_visit(node)
 
     def visit_If(self, node: ast.If) -> None:
         # setup.py files often keep maintainer shortcuts such as
@@ -162,10 +179,16 @@ class _PyVisitor(ast.NodeVisitor):
             self.aliases[alias.asname or alias.name] = f"{node.module or ''}.{alias.name}"
 
     def _resolve(self, func: ast.expr) -> str:
+        # getattr(os, "system") is os.system
+        if (isinstance(func, ast.Call) and getattr(func.func, "id", "") == "getattr"
+                and len(func.args) >= 2 and isinstance(func.args[1], ast.Constant)
+                and isinstance(func.args[1].value, str)):
+            return f"{self._resolve(func.args[0])}.{func.args[1].value}"
         try:
             dotted = ast.unparse(func)
         except Exception:
             return ""
+        dotted = IMPORT_CALL.sub(r"\2", dotted)  # __import__("os").system is os.system
         head, _, rest = dotted.partition(".")
         head = self.aliases.get(head, head)
         return f"{head}.{rest}" if rest else head
@@ -182,7 +205,9 @@ class _PyVisitor(ast.NodeVisitor):
         if name in ("exec", "eval", "builtins.exec", "builtins.eval"):
             args = " ".join(ast.unparse(a) for a in node.args)
             literal = bool(node.args) and isinstance(node.args[0], ast.Constant)
-            if PY_DECODERS.search(args):
+            carried = any(isinstance(n, ast.Name) and n.id in self.decoded
+                          for a in node.args for n in ast.walk(a))
+            if carried or PY_DECODERS.search(args):
                 self.hits.append(("exec-decoded", node.lineno, name))
             elif not literal:
                 self.hits.append(("exec", node.lineno, name))
@@ -238,6 +263,11 @@ def check_python_file(rel: str, source: str, install_time: bool, demote: bool) -
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
+        findings.append(
+            Finding("py-unparseable", "info" if demote else "low", "Python file could not be parsed",
+                    "This file is not valid Python for this scanner, so only the text checks ran on it. "
+                    "Old Python 2 code does this; so does code written to dodge analysis.", rel)
+        )
         return findings + _combo_findings(rel, caps, set(), demote, None, lines)
     visitor = _PyVisitor()
     visitor.visit(tree)
@@ -395,7 +425,7 @@ def check_files(root: Path, info: PackageInfo, only: set[str] | None = None,
                     command[:300],
                 )
             )
-            for script in re.findall(r"[\w./-]+\.(?:c|m)?js", command):
+            for script in re.findall(r"[\w./-]+\.(?:[cm]?js|[cm]?ts)\b", command):
                 install_files.add(script.lstrip("./"))
 
     for path in sorted(root.rglob("*")):
@@ -428,10 +458,15 @@ def check_files(root: Path, info: PackageInfo, only: set[str] | None = None,
                         "The package ships a ready-made program that this scanner cannot read.", rel)
             )
 
-        if suffix not in (".py", ".js", ".cjs", ".mjs"):
+        if suffix not in CODE_SUFFIXES:
             continue
         if path.stat().st_size > MAX_SOURCE_BYTES:
             stats["skipped_large"] += 1
+            findings.append(
+                Finding("skipped-large", "info" if demote else "low", "Code file too large to read",
+                        f"This file is over {MAX_SOURCE_BYTES // 2**20} MB and was not analysed. "
+                        "Source files are rarely this big; check it by hand.", rel)
+            )
             continue
         source = path.read_text(errors="replace")
         if suffix == ".py":
@@ -483,7 +518,10 @@ def check_history(info: PackageInfo, now: datetime | None = None) -> list[Findin
     if not dated:
         return findings
 
-    first, latest = dated[0], dated[-1]
+    first = dated[0]
+    index = next((i for i, r in enumerate(dated) if r.version == info.version), len(dated) - 1)
+    dated = dated[: index + 1]
+    latest = dated[-1]
     if now - first.published < timedelta(days=30):
         findings.append(
             Finding("new-package", "low", "Very new package",
@@ -522,9 +560,14 @@ GENERATED = re.compile(
 NPM_BUILD_DIRS = {"dist", "build", "lib", "out", "cjs", "esm", "umd", "types", "es", "bundle"}
 
 
-def check_source_match(root: Path, info: PackageInfo, repo_files: set[str] | None,
-                       flagged: set[str]) -> list[Finding]:
-    """Code files in the published package that the linked repository does not contain."""
+def check_source_match(root: Path, info: PackageInfo, repo_files, flagged: set[str],
+                       ref: str | None = None) -> list[Finding]:
+    """Code files in the published package that the linked repository lacks or has differently.
+
+    `repo_files` maps repository paths to content hashes (a plain set of paths also works).
+    `ref` is the release tag the repository was read at; without one only names are compared,
+    because the default branch has usually moved on since the release.
+    """
     if not info.repo_url:
         return []
     if repo_files is None:
@@ -532,33 +575,57 @@ def check_source_match(root: Path, info: PackageInfo, repo_files: set[str] | Non
             Finding("source-unavailable", "info", "Could not compare with the source repository",
                     f"{info.repo_url} could not be downloaded, so this check was skipped.")
         ]
-    missing = []
+    by_name: dict[str, list[str]] = {}
+    for repo_path in repo_files:
+        by_name.setdefault(repo_path.rsplit("/", 1)[-1], []).append(repo_path)
+    compare = bool(ref) and isinstance(repo_files, dict)
+
+    missing, changed = [], []
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root).as_posix()
-        if not path.is_file() or path.suffix not in (".py", ".js", ".cjs", ".mjs"):
+        if not path.is_file() or path.suffix not in CODE_SUFFIXES:
             continue
         if GENERATED.search(rel):
             continue
         if info.ecosystem == "npm" and set(rel.split("/")[:-1]) & NPM_BUILD_DIRS:
             continue
-        if rel in repo_files or any(f.endswith("/" + rel) for f in repo_files):
-            continue
-        missing.append(rel)
-    if not missing:
-        return []
+        same_path = [c for c in by_name.get(path.name, []) if c == rel or c.endswith("/" + rel)]
+        if not same_path:
+            missing.append(rel)
+        elif compare and content_hash(path.read_bytes()) not in {repo_files[c] for c in same_path}:
+            changed.append(rel)
+
+    def listed(files: list[str]) -> str:
+        return ", ".join(files[:8]) + (" ..." if len(files) > 8 else "")
+
+    findings = []
     hot = [m for m in missing if m in flagged]
-    shown = ", ".join((hot or missing)[:8]) + (" ..." if len(hot or missing) > 8 else "")
     if hot:
-        return [
+        findings.append(
             Finding("unpublished-source-flagged", "high", "Flagged code is missing from the source repository",
-                    f"These files triggered other findings and do not exist in {info.repo_url}: {shown}. "
+                    f"These files triggered other findings and do not exist in {info.repo_url}: {listed(hot)}. "
                     "Code that only exists in the published package is how tampered releases look.")
-        ]
-    return [
-        Finding("unpublished-source", "low", "Some files are not in the source repository",
-                f"{len(missing)} code file(s) in the package were not found in {info.repo_url}: {shown}. "
-                "This is often a build step or an unpushed change, but it is worth a look.")
-    ]
+        )
+    elif missing:
+        findings.append(
+            Finding("unpublished-source", "low", "Some files are not in the source repository",
+                    f"{len(missing)} code file(s) in the package were not found in {info.repo_url}: "
+                    f"{listed(missing)}. This is often a build step or an unpushed change, but it is worth a look.")
+        )
+    hot = [c for c in changed if c in flagged]
+    if hot:
+        findings.append(
+            Finding("source-differs-flagged", "medium", "Flagged code differs from the tagged source",
+                    f"These files triggered other findings and are not the same as in {info.repo_url} at "
+                    f"{ref}: {listed(hot)}. A build step can cause this; so can a tampered release.")
+        )
+    elif changed:
+        findings.append(
+            Finding("source-differs", "low", "Some files differ from the tagged source",
+                    f"{len(changed)} code file(s) are not the same as in {info.repo_url} at {ref}: "
+                    f"{listed(changed)}. Usually a build step, but worth a look.")
+        )
+    return findings
 
 
 def check_vulnerabilities(vulns: list[dict] | None) -> list[Finding]:
@@ -610,16 +677,38 @@ def verdict(points: int) -> str:
 
 
 def load_manifest_names(filename: str, content: str) -> list[dict]:
-    """Parse requirements.txt or package.json into a list of packages to scan."""
+    """Parse requirements.txt, package.json or package-lock.json into packages to scan."""
     packages: list[dict] = []
+
+    def npm(name: str, version: str | None) -> None:
+        packages.append({"ecosystem": "npm", "name": name, "version": version})
+
+    def locked(deps: dict) -> None:  # package-lock.json version 1: nested "dependencies"
+        for name, entry in deps.items():
+            if isinstance(entry, dict):
+                if re.fullmatch(r"\d[\w.+-]*", str(entry.get("version", ""))):
+                    npm(name, entry["version"])
+                locked(entry.get("dependencies") or {})
+
     if filename.lower().endswith(".json") or content.lstrip().startswith("{"):
         data = json.loads(content)
-        for section in ("dependencies", "devDependencies", "optionalDependencies"):
-            for name, spec in (data.get(section) or {}).items():
-                exact = re.fullmatch(r"[\^~=v]?(\d+\.\d+\.\d+[\w.+-]*)", str(spec).strip())
-                packages.append(
-                    {"ecosystem": "npm", "name": name, "version": exact.group(1) if exact else None}
-                )
+        if not isinstance(data, dict):
+            return []
+        if "lockfileVersion" in data:
+            # A lockfile pins every package, including the ones your dependencies pull in.
+            for key, entry in (data.get("packages") or {}).items():
+                name = key.rpartition("node_modules/")[2]
+                if name and isinstance(entry, dict) and entry.get("version") and not entry.get("link"):
+                    npm(name, entry["version"])
+            if not packages:
+                locked(data.get("dependencies") or {})
+        else:
+            for section in ("dependencies", "devDependencies", "optionalDependencies"):
+                for name, spec in (data.get(section) or {}).items():
+                    # Exact versions and ^/~ ranges are kept; the registry lookup resolves a range
+                    # to the newest version it allows. Anything else means "latest".
+                    wanted = re.fullmatch(r"[=v]?([\^~]?\d+\.\d+\.\d+[\w.+-]*)", str(spec).strip())
+                    npm(name, wanted.group(1) if wanted else None)
     else:
         for raw in content.splitlines():
             line = raw.split("#", 1)[0].strip()
@@ -628,5 +717,7 @@ def load_manifest_names(filename: str, content: str) -> list[dict]:
             match = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(?:==\s*([\w.!+-]+))?", line)
             if match:
                 packages.append({"ecosystem": "pypi", "name": match.group(1), "version": match.group(2)})
-    unique = {(p["ecosystem"], p["name"].lower()): p for p in packages}
+    # A lockfile can hold several versions of one package; each is a different download.
+    unique = {(p["ecosystem"], p["name"].lower(), p["version"] if "lockfileVersion" in content else None): p
+              for p in packages}
     return list(unique.values())

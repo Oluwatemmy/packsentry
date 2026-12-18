@@ -45,6 +45,22 @@ def test_bad_input_is_rejected():
 
 def test_manifest_endpoint():
     ok = client.post("/api/manifest", json={"filename": "requirements.txt", "content": "flask==3.0.0\n"})
-    assert ok.json() == [{"ecosystem": "pypi", "name": "flask", "version": "3.0.0"}]
+    assert ok.json() == {"packages": [{"ecosystem": "pypi", "name": "flask", "version": "3.0.0"}], "total": 1}
     assert client.post("/api/manifest", json={"filename": "package.json", "content": "{bad"}).status_code == 400
     assert client.post("/api/manifest", json={"filename": "x.txt", "content": "# nothing\n"}).status_code == 400
+
+
+def test_same_version_is_reused_and_unreadable_archives_are_502(monkeypatch):
+    calls = []
+    monkeypatch.setattr(scanner, "scan", lambda *a, **k: calls.append(a) or {**FAKE, "name": "reused"})
+    body = {"ecosystem": "pypi", "name": "Reused", "version": "1.0.0", "reuse": True}
+    first = client.post("/api/scans", json=body).json()
+    assert client.post("/api/scans", json=body).json()["id"] == first["id"] and len(calls) == 1
+    assert client.post("/api/scans", json={**body, "reuse": False}).json()["id"] != first["id"]
+
+    def corrupt(*a, **k):
+        import zipfile
+        raise zipfile.BadZipFile("File is not a zip file")
+
+    monkeypatch.setattr(scanner, "scan", corrupt)
+    assert client.post("/api/scans", json={"ecosystem": "pypi", "name": "broken"}).status_code == 502

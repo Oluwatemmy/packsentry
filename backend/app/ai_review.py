@@ -10,7 +10,7 @@ import json
 import re
 from pathlib import Path
 
-from .checks import SEVERITIES, Finding
+from .checks import SEVERITIES, SOURCE_LABEL, Finding
 from .registry import PackageInfo
 
 MAX_FILES = 5
@@ -55,23 +55,33 @@ async def _ask(prompt: str) -> str:
     return answer
 
 
-def review(root: Path, info: PackageInfo, findings: list[Finding]) -> dict:
+def review(root: Path, info: PackageInfo, findings: list[Finding],
+           source_root: Path | None = None) -> dict:
     """Judge the flagged files and adjust the findings in place."""
     if not available():
         return {"status": "unavailable", "detail": "claude-agent-sdk is not installed.", "files": []}
 
+    def locate(rel: str) -> Path:
+        # setup.py from the source archive is reported with a label and lives in its own folder.
+        if source_root and rel.endswith(" " + SOURCE_LABEL):
+            return source_root / rel.removesuffix(" " + SOURCE_LABEL)
+        return root / rel
+
     worst: dict[str, int] = {}
     for finding in findings:
         level = SEVERITIES.index(finding.severity)
-        if finding.file and level >= SEVERITIES.index("medium") and (root / finding.file).is_file():
+        if finding.file and level >= SEVERITIES.index("medium") and locate(finding.file).is_file():
             worst[finding.file] = max(worst.get(finding.file, 0), level)
     files = sorted(worst, key=lambda f: -worst[f])[:MAX_FILES]
     if not files:
         return {"status": "skipped", "detail": "Nothing was flagged strongly enough to review.", "files": []}
 
     blocks = []
+    lines_sent: dict[str, int | None] = {}  # None: the whole file was sent
     for rel in files:
-        text = (root / rel).read_text(errors="replace")[:MAX_CHARS]
+        full = locate(rel).read_text(errors="replace")
+        text = full[:MAX_CHARS]
+        lines_sent[rel] = None if len(full) <= MAX_CHARS else text.count("\n")
         flags = "; ".join(sorted({f.title for f in findings if f.file == rel}))
         blocks.append(f"=== FILE {rel} (flagged for: {flags}) ===\n{text}\n=== END FILE ===")
     prompt = PROMPT.format(
@@ -94,8 +104,13 @@ def review(root: Path, info: PackageInfo, findings: list[Finding]) -> dict:
         reviewed.append({"file": rel, "verdict": judged, "explanation": explanation})
         if judged == "benign":
             # Soften the rule findings for this file by one level; the reason stays visible.
+            # Critical findings stay: a model that was talked round must not clear those. So do
+            # findings in a part of a long file that the model was never shown.
+            seen = lines_sent[rel]
             for finding in findings:
-                if finding.file == rel and finding.severity not in ("info",):
+                if finding.file != rel or finding.severity in ("info", "critical"):
+                    continue
+                if seen is None or (finding.line and finding.line <= seen):
                     finding.severity = SEVERITIES[SEVERITIES.index(finding.severity) - 1]
         elif judged == "malicious":
             findings.append(
