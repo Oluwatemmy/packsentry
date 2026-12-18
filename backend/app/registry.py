@@ -4,6 +4,7 @@ Nothing here installs or runs a package: archives are only downloaded and extrac
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import tarfile
@@ -88,6 +89,9 @@ def fetch_pypi(name: str, version: str | None = None) -> PackageInfo:
     version = version or info["version"]
     if version not in data["releases"] or not data["releases"][version]:
         raise PackageNotFound(f"{name} has no version {version} on PyPI")
+    if version != info["version"]:
+        # The summary and links above describe the newest release; get this version's own.
+        info = _get_json(f"https://pypi.org/pypi/{name}/{version}/json", f"{name} {version}")["info"]
 
     releases = []
     for ver, files in data["releases"].items():
@@ -122,11 +126,31 @@ def fetch_pypi(name: str, version: str | None = None) -> PackageInfo:
     )
 
 
+def _newest_in_range(spec: str, versions: dict) -> str | None:
+    """The newest stable version a ^ or ~ range allows, which is what npm would install."""
+    base = re.fullmatch(r"[\^~](\d+)\.(\d+)\.(\d+)", spec)
+    if not base:
+        return None
+    low = tuple(map(int, base.groups()))
+    # ~1.2.3 and ^0.2.3 stay within the minor version; ^1.2.3 stays within the major.
+    fixed = 2 if spec[0] == "~" or low[0] == 0 else 1
+    best = None
+    for candidate in versions:
+        parts = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", candidate)  # skips pre-releases
+        if parts:
+            found = tuple(map(int, parts.groups()))
+            if found[:fixed] == low[:fixed] and found >= low and (best is None or found > best):
+                best = found
+    return ".".join(map(str, best)) if best else None
+
+
 def fetch_npm(name: str, version: str | None = None) -> PackageInfo:
     data = _get_json(
         f"https://registry.npmjs.org/{name.replace('/', '%2F')}", f"{name} is not on npm"
     )
     version = version or data.get("dist-tags", {}).get("latest")
+    if version and version[0] in "^~":
+        version = _newest_in_range(version, data.get("versions", {})) or version
     meta = data.get("versions", {}).get(version)
     if not meta:
         raise PackageNotFound(f"{name} has no version {version} on npm")
@@ -229,18 +253,46 @@ def unpack(archive: bytes, filename: str, dest: Path) -> Path:
     return entries[0] if len(entries) == 1 and entries[0].is_dir() else dest
 
 
-def repo_file_list(repo_url: str) -> set[str] | None:
-    """File paths in the default branch of a GitHub repository, or None if unavailable."""
+def content_hash(data: bytes) -> str:
+    """Hash of a file's content, ignoring Windows/Unix line-ending differences."""
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+HASHED_SUFFIXES = (".py", ".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx", ".mts", ".cts")
+
+
+def repo_files(repo_url: str, version: str | None = None) -> tuple[dict[str, str], str | None] | None:
+    """Files in a GitHub repository as {path: content hash}, plus the release tag they came from.
+
+    The tag for `version` is tried first. If there is none, the default branch is used and the
+    tag is None: names can still be compared, contents cannot. Only code files are hashed.
+    Returns None when the repository cannot be read.
+    """
     match = re.match(r"https://github\.com/([\w.-]+)/([\w.-]+)$", repo_url)
     if not match:
         return None
-    url = f"https://codeload.github.com/{match.group(1)}/{match.group(2)}/tar.gz/HEAD"
-    try:
-        archive = download(url)
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:*") as tf:
-            return {m.name.split("/", 1)[1] for m in tf if m.isfile() and "/" in m.name}
-    except (httpx.HTTPError, tarfile.TarError, PackageTooLarge):
-        return None
+    base = f"https://codeload.github.com/{match.group(1)}/{match.group(2)}/tar.gz/"
+    refs = [(f"refs/tags/{tag}", tag) for tag in (f"v{version}", version) if version] + [("HEAD", None)]
+    for ref, tag in refs:
+        try:
+            archive = download(base + ref)
+        except httpx.HTTPStatusError:
+            continue  # no such tag
+        except (httpx.HTTPError, PackageTooLarge):
+            return None
+        try:
+            files = {}
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:*") as tf:
+                for member in tf:
+                    if not member.isfile() or "/" not in member.name:
+                        continue
+                    path = member.name.split("/", 1)[1]
+                    hashed = path.endswith(HASHED_SUFFIXES) and member.size <= 2 * 1024 * 1024
+                    files[path] = content_hash(tf.extractfile(member).read()) if hashed else ""
+            return files, tag
+        except tarfile.TarError:
+            return None
+    return None
 
 
 def known_vulnerabilities(ecosystem: str, name: str, version: str) -> list[dict] | None:

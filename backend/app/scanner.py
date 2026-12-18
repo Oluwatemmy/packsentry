@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import ai_review, checks, registry
@@ -9,29 +10,31 @@ from . import ai_review, checks, registry
 
 def scan(ecosystem: str, name: str, version: str | None = None, use_ai: bool = False) -> dict:
     info = registry.fetch(ecosystem, name.strip(), version or None)
-    archive = registry.download(info.archive_url)
 
-    with tempfile.TemporaryDirectory(prefix="packsentry-") as tmp:
+    # The downloads do not depend on each other, so they run side by side.
+    with ThreadPoolExecutor(max_workers=3) as pool, tempfile.TemporaryDirectory(prefix="packsentry-") as tmp:
+        repo = pool.submit(registry.repo_files, info.repo_url, info.version) if info.repo_url else None
+        vulns = pool.submit(registry.known_vulnerabilities, ecosystem, info.name, info.version)
+        source = pool.submit(registry.download, info.source_url) if info.source_url else None
+        archive = registry.download(info.archive_url)
+
         root = registry.unpack(archive, info.archive_name, Path(tmp) / "installed")
         findings, stats = checks.check_files(root, info)
-        if info.source_url:
+        source_root = None
+        if source:
             # The wheel above is what gets installed. From the source archive only setup.py
             # matters: it runs when a machine has to build the package itself.
-            source_root = registry.unpack(
-                registry.download(info.source_url), info.source_name, Path(tmp) / "source"
-            )
-            extra, _ = checks.check_files(source_root, info, {"setup.py"}, "(source archive)")
+            source_root = registry.unpack(source.result(), info.source_name, Path(tmp) / "source")
+            extra, _ = checks.check_files(source_root, info, {"setup.py"}, checks.SOURCE_LABEL)
             findings += extra
         flagged = {f.file for f in findings if f.file and f.severity != "info"}
-        repo_files = registry.repo_file_list(info.repo_url) if info.repo_url else None
-        findings += checks.check_source_match(root, info, repo_files, flagged)
+        repo_files, ref = (repo.result() if repo else None) or (None, None)
+        findings += checks.check_source_match(root, info, repo_files, flagged, ref)
         findings += checks.check_name(info)
         findings += checks.check_history(info)
-        findings += checks.check_vulnerabilities(
-            registry.known_vulnerabilities(ecosystem, info.name, info.version)
-        )
+        findings += checks.check_vulnerabilities(vulns.result())
         rule_score = checks.score(findings)
-        review = ai_review.review(root, info, findings) if use_ai else None
+        review = ai_review.review(root, info, findings, source_root) if use_ai else None
 
     points = checks.score(findings)
     order = {s: i for i, s in enumerate(reversed(checks.SEVERITIES))}
@@ -43,6 +46,7 @@ def scan(ecosystem: str, name: str, version: str | None = None, use_ai: bool = F
         "version": info.version,
         "summary": info.summary,
         "repo_url": info.repo_url,
+        "source_ref": ref,
         "archive": info.archive_name,
         "maintainers": info.maintainers,
         "release_count": len(info.releases),
