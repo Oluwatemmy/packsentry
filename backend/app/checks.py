@@ -157,6 +157,17 @@ class _PyVisitor(ast.NodeVisitor):
                 self.decoded |= {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
         self.generic_visit(node)
 
+    def visit_FunctionDef(self, node) -> None:
+        # Decoded names are tracked per function, and a parameter is the caller's data: without
+        # this, `data = zlib.decompress(b)` in one function taints `eval(data)` in another.
+        outer, a = self.decoded, node.args
+        params = a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]
+        self.decoded = outer - {p.arg for p in params}
+        self.generic_visit(node)
+        self.decoded = outer
+
+    visit_AsyncFunctionDef = visit_Lambda = visit_FunctionDef
+
     def visit_If(self, node: ast.If) -> None:
         # setup.py files often keep maintainer shortcuts such as
         # `if sys.argv[-1] == "publish": os.system(...)`. Those do not run on install.

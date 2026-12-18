@@ -132,8 +132,11 @@ def _newest_in_range(spec: str, versions: dict) -> str | None:
     if not base:
         return None
     low = tuple(map(int, base.groups()))
-    # ~1.2.3 and ^0.2.3 stay within the minor version; ^1.2.3 stays within the major.
+    # ~1.2.3 and ^0.2.3 stay within the minor version; ^1.2.3 stays within the major;
+    # ^0.0.3 means exactly 0.0.3.
     fixed = 2 if spec[0] == "~" or low[0] == 0 else 1
+    if spec[0] == "^" and low[:2] == (0, 0):
+        fixed = 3
     best = None
     for candidate in versions:
         parts = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", candidate)  # skips pre-releases

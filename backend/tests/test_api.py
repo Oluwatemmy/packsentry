@@ -57,6 +57,11 @@ def test_same_version_is_reused_and_unreadable_archives_are_502(monkeypatch):
     first = client.post("/api/scans", json=body).json()
     assert client.post("/api/scans", json=body).json()["id"] == first["id"] and len(calls) == 1
     assert client.post("/api/scans", json={**body, "reuse": False}).json()["id"] != first["id"]
+    # A range is looked up under the version it resolves to.
+    monkeypatch.setattr(registry, "fetch", lambda eco, name, version: type("Info", (), {"version": "1.0.0"}))
+    before = len(calls)
+    ranged = client.post("/api/scans", json={**body, "version": "^1.0.0"})
+    assert len(calls) == before and ranged.json()["version"] == "1.0.0"
 
     def corrupt(*a, **k):
         import zipfile
