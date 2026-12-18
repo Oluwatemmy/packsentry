@@ -317,6 +317,14 @@ def test_decode_then_exec_in_two_steps_is_critical():
     assert {"py-exec-decoded", "install-time-code"} <= rules(found, "high")
 
 
+def test_decoded_names_do_not_leak_between_functions():
+    src = ("import zlib\ndef load(blob):\n    data = zlib.decompress(blob)\n    return data\n"
+           "def calc(data):\n    return eval(data)\n")
+    assert "py-exec-decoded" not in rules(checks.check_python_file("pkg/a.py", src, False, False))
+    inside = "import zlib\ndef run(blob):\n    data = zlib.decompress(blob)\n    exec(data)\n"
+    assert "py-exec-decoded" in rules(checks.check_python_file("pkg/a.py", inside, False, False))
+
+
 @pytest.mark.parametrize("call", ['__import__("os").system("id")', 'getattr(os, "system")("id")',
                                   'importlib.import_module("subprocess").run("id")'])
 def test_indirect_process_calls_are_seen(call):
@@ -375,6 +383,9 @@ def test_npm_ranges_resolve_to_the_newest_allowed_version():
     assert registry._newest_in_range("~1.2.3", versions) == "1.2.9"
     assert registry._newest_in_range("^0.2.3", versions) == "0.2.8"
     assert registry._newest_in_range("^9.0.0", versions) is None
+    exact = dict.fromkeys(["0.0.3", "0.0.4"])
+    assert registry._newest_in_range("^0.0.3", exact) == "0.0.3"
+    assert registry._newest_in_range("~0.0.3", exact) == "0.0.4"
 
 
 def test_lockfile_parsing():

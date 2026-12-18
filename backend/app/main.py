@@ -48,12 +48,17 @@ def health() -> dict:
 
 @app.post("/api/scans")
 def create_scan(request: ScanRequest) -> dict:
-    if request.reuse and request.version:
-        earlier = db.find(request.ecosystem, request.name, request.version, request.ai)
-        if earlier:
-            return earlier
+    version = request.version
     try:
-        result = scanner.scan(request.ecosystem, request.name, request.version, request.ai)
+        if request.reuse and version:
+            if version[0] in "^~":
+                # Scans are stored under the version a range resolved to, so resolve it first.
+                # ponytail: one extra metadata request on a miss; pass the info into scan() if it matters.
+                version = registry.fetch(request.ecosystem, request.name, version).version
+            earlier = db.find(request.ecosystem, request.name, version, request.ai)
+            if earlier:
+                return earlier
+        result = scanner.scan(request.ecosystem, request.name, version, request.ai)
     except registry.PackageNotFound as exc:
         raise HTTPException(404, str(exc))
     except registry.PackageTooLarge as exc:
